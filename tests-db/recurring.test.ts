@@ -73,6 +73,7 @@ async function limpiar() {
   await db.delete(schema.cards).where(like(schema.cards.title, `${P}%`));
   await db.delete(schema.projects).where(like(schema.projects.title, `${P}%`));
   await db.delete(schema.settings).where(like(schema.settings.key, "sim_gcal_ev:%"));
+  await setSetting("sim_gcal_falla_ocurrencia", "0");
 }
 
 beforeAll(async () => {
@@ -272,5 +273,95 @@ describe("compatibilidad", () => {
     expect(back).toHaveLength(1);
     expect(back[0].recurrence ?? null).toBeNull();
     expect((await cardOf(id)).recurrence).toBeNull();
+  });
+});
+
+describe("cancelaciones tras actualizar la serie (Google las descarta al cambiar el maestro)", () => {
+  const MAN = addDays(HOY, 1);
+  const editar = (id: string, o: Record<string, string>) =>
+    cards.saveTaskAction(
+      form({ id, dueDate: MAN, startTime: "11:00", repeat: "1", repeatEvery: "1", repeatUntil: "", eventMinutes: "10", ...o })
+    );
+  const filaAviso = async (id: string) =>
+    (await db.select().from(schema.cardReminders).where(eq(schema.cardReminders.cardId, id)))[0];
+  const ocurrencia = async (id: string, date: string) =>
+    (await db.select().from(schema.cardOccurrences).where(and(eq(schema.cardOccurrences.cardId, id), eq(schema.cardOccurrences.date, date))))[0];
+
+  /** Serie desde mañana 11:00 con la de mañana completada por adelantado. */
+  async function serieConMananaHecha() {
+    const id = await nuevaSerie({ dueDate: MAN, startTime: "11:00" });
+    const r = await cards.completeCardAction(id, true);
+    expect(r.recurring?.date).toBe(MAN);
+    expect((await simEvents(id))[0].cancelledDates).toEqual([MAN]);
+    expect((await ocurrencia(id, MAN)).gcalCancelled).toBe(true);
+    return id;
+  }
+
+  it("el simulador, como Google, no conserva solo las cancelaciones al actualizar el maestro", async () => {
+    const { calendarPort } = await import("@/lib/avisos/gcal");
+    const { avisoEventBody, desiredAviso } = await import("@/lib/avisos/logic");
+    const id = await serieConMananaHecha();
+    const row = await filaAviso(id);
+    const card = await cardOf(id);
+    const body = avisoEventBody(card, desiredAviso(card, row)!, "https://x");
+    await calendarPort().update(row.calendarId!, row.gcalEventId!, body); // update directo, sin syncAviso
+    expect((await simEvents(id))[0].cancelledDates).toEqual([]);
+  });
+
+  it("cambiar 11:00 → 12:00: la ocurrencia completada sigue cancelada; Deshacer la restaura", async () => {
+    const id = await serieConMananaHecha();
+    const r = await editar(id, { startTime: "12:00" });
+    expect(r.avisoError).toBeUndefined();
+    const ev = (await simEvents(id))[0];
+    expect(ev.start).toBe(`${MAN}T12:00:00`);
+    expect(ev.cancelledDates).toEqual([MAN]); // reaplicada por syncAviso con la hora nueva
+    expect((await filaAviso(id)).lastError).toBeNull();
+
+    await cards.completeCardAction(id, false, null, null);
+    expect((await simEvents(id))[0].cancelledDates).toEqual([]);
+    expect(await ocurrencia(id, MAN)).toBeUndefined();
+    expect((await cardOf(id)).dueDate).toBe(MAN);
+  });
+
+  it("cambiar la duración también conserva la cancelación", async () => {
+    const id = await serieConMananaHecha();
+    const r = await editar(id, { eventMinutes: "15" });
+    expect(r.avisoError).toBeUndefined();
+    const ev = (await simEvents(id))[0];
+    expect(ev.end).toBe(`${MAN}T11:15:00`);
+    expect(ev.cancelledDates).toEqual([MAN]);
+  });
+
+  it("una fecha que ya no pertenece a la serie nueva no se intenta cancelar", async () => {
+    const id = await serieConMananaHecha();
+    // si se intentara cancelar alguna ocurrencia, fallaría
+    await setSetting("sim_gcal_falla_ocurrencia", "1");
+    const r = await editar(id, { dueDate: addDays(MAN, 1) }); // la serie empieza un día después
+    expect(r.avisoError).toBeUndefined();
+    expect((await filaAviso(id)).lastError).toBeNull();
+    expect((await simEvents(id))[0].cancelledDates).toEqual([]);
+    expect((await ocurrencia(id, MAN)).gcalCancelled).toBe(true); // el historial no se toca
+  });
+
+  it("si no se puede reaplicar: last_error, no cuenta como sincronizado y «Reparar avisos» lo arregla", async () => {
+    const id = await serieConMananaHecha();
+    const before = (await filaAviso(id)).lastSyncedAt;
+    await setSetting("sim_gcal_falla_ocurrencia", "1");
+    const r = await editar(id, { startTime: "12:00" });
+    expect(r.avisoError).toMatch(/no se pudo volver a quitar de Google la ocurrencia ya hecha del/);
+    const fila = await filaAviso(id);
+    expect(fila.lastError).toMatch(/Reparar avisos/);
+    expect(fila.lastSyncedAt).toBe(before); // no se marca como sincronizado
+    expect((await ocurrencia(id, MAN)).gcalCancelled).toBe(true);
+    expect((await simEvents(id))[0].cancelledDates).toEqual([]);
+    const { avisoStateFor } = await import("@/lib/avisos/sync");
+    expect((await avisoStateFor(id))?.synced).toBe(false);
+
+    await setSetting("sim_gcal_falla_ocurrencia", "0");
+    const rep = await repairAvisos();
+    expect(rep.fallidos).toBe(0);
+    expect((await filaAviso(id)).lastError).toBeNull();
+    expect((await simEvents(id))[0].cancelledDates).toEqual([MAN]);
+    expect((await avisoStateFor(id))?.synced).toBe(true);
   });
 });

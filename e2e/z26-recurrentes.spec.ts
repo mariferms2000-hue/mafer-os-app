@@ -91,7 +91,7 @@ test("crear una serie diaria 11:00–11:10 con aviso: un solo evento recurrente 
   fs.mkdirSync(QA_DIR, { recursive: true });
   await dialog.screenshot({ path: path.join(QA_DIR, "01-nueva-serie.png") });
   await page.getByTestId("new-task-save").click();
-  await expect(page.getByText("Tarea creada ✓")).toBeVisible();
+  await expect(page.getByText("Tarea creada ✓")).toBeVisible({ timeout: 15_000 });
 
   const id = await cardId();
   expect(await cardRow(id)).toMatchObject({
@@ -162,7 +162,7 @@ test("marcar hecha la de hoy no borra la serie; Deshacer la devuelve", async ({ 
   await expect(detail.getByTestId("card-complete")).toHaveText(/Marcar hecha/);
   await detail.getByTestId("card-complete").click();
   const toast = page.locator('[role="status"]').filter({ hasText: "La serie sigue" });
-  await expect(toast).toBeVisible();
+  await expect(toast).toBeVisible({ timeout: 15_000 });
   await expect(toast).not.toContainText("Progreso"); // sin crédito del Jardín
 
   let row = await cardRow(id);
@@ -199,7 +199,8 @@ test("cambiar la duración actualiza la misma serie en Google", async ({ page })
   await expect(detail.getByTestId("card-due-input")).toHaveValue(AYER); // la fecha es el inicio de la serie
   await detail.getByTestId("event-minutes").getByRole("radio", { name: "15 min" }).click();
   await detail.getByTestId("card-save").click();
-  await expect(page.getByText("Tarea actualizada ✓")).toBeVisible();
+  // guardar una serie encadena varias consultas a Supabase: desde la Mac (~95 ms c/u) pasa de 5 s
+  await expect(page.getByText("Tarea actualizada ✓")).toBeVisible({ timeout: 15_000 });
   const ev = await seriesEvents(id);
   expect(ev).toHaveLength(1);
   expect(ev[0].id).toBe(before[0].id);
@@ -212,7 +213,7 @@ test("terminar la serie desde hoy conserva el pasado y quita el futuro", async (
   const id = await cardId();
   await page.goto(`/?abrir=${id}`);
   await page.getByTestId("card-detail").getByTestId("end-series").click();
-  await expect(page.getByText("Serie terminada desde hoy. Las ocurrencias pasadas se conservan.")).toBeVisible();
+  await expect(page.getByText("Serie terminada desde hoy. Las ocurrencias pasadas se conservan.")).toBeVisible({ timeout: 15_000 });
 
   const row = await cardRow(id);
   expect(row.recurrence_until).toBe(HOY); // la de hoy ya estaba hecha: es historial

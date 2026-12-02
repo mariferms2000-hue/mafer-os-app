@@ -1,8 +1,9 @@
 import "server-only";
-import { eq, inArray, isNotNull } from "drizzle-orm";
+import { and, eq, gte, inArray, isNotNull } from "drizzle-orm";
 import { db, now, schema, today } from "@/lib/db";
 import { getSetting, setSetting } from "@/lib/auth";
-import { calendarPort, type CalendarKind } from "./gcal";
+import { calendarPort, type CalendarKind, type CalendarPort } from "./gcal";
+import { isOccurrence, type Series } from "@/lib/recurrence";
 import {
   DEFAULT_AVISO_TIME,
   avisoEventBody,
@@ -136,6 +137,15 @@ export async function syncAviso(cardId: string): Promise<SyncResult> {
       }
       for (const extra of found) if (extra.id !== id) await port.remove(cal, extra.id);
     }
+    // Google descarta las ocurrencias canceladas al cambiar el maestro (visto
+    // en la prueba real: cambiar la hora las revive). Se vuelven a aplicar
+    // SIEMPRE tras actualizar o recrear la serie; si alguna falla, el aviso NO
+    // queda como sincronizado y «Reparar avisos» lo reintenta.
+    const reapplyError = when.series ? await reapplyCancellations(port, cal, id, cardId, when.series, when.time) : null;
+    if (reapplyError) {
+      await saveRow(cardId, { calendarId: cal, gcalEventId: id, lastError: reapplyError });
+      return { ok: false, error: reapplyError };
+    }
     await saveRow(cardId, { calendarId: cal, gcalEventId: id, lastError: null, lastSyncedAt: now() });
     return { ok: true };
   } catch (e) {
@@ -143,6 +153,52 @@ export async function syncAviso(cardId: string): Promise<SyncResult> {
     await saveRow(cardId, { lastError: error });
     return { ok: false, error };
   }
+}
+
+/**
+ * Vuelve a cancelar en Google las ocurrencias que Mafer OS tiene como
+ * completadas antes de su hora (`gcal_cancelled`), usando la serie y la hora
+ * ACTUALES. Solo las de hoy en adelante (las pasadas ya no pueden sonar, y así
+ * el número de llamadas no crece con el historial) y solo si la fecha sigue
+ * siendo una ocurrencia válida de la serie (inicio, fin e intervalo). Devuelve
+ * el mensaje de error si alguna no se pudo cancelar, o null.
+ */
+async function reapplyCancellations(
+  port: CalendarPort,
+  calendarId: string,
+  eventId: string,
+  cardId: string,
+  series: Series,
+  time: string
+): Promise<string | null> {
+  const rows = await db
+    .select({ date: schema.cardOccurrences.date })
+    .from(schema.cardOccurrences)
+    .where(
+      and(
+        eq(schema.cardOccurrences.cardId, cardId),
+        eq(schema.cardOccurrences.gcalCancelled, true),
+        gte(schema.cardOccurrences.date, today())
+      )
+    );
+  const failed: string[] = [];
+  let detail = "";
+  for (const { date } of rows) {
+    if (!isOccurrence(series, date)) continue; // ya no pertenece a la serie actual
+    try {
+      if ((await port.setInstanceCancelled(calendarId, eventId, date, time, true)) !== "ok") {
+        failed.push(date);
+        detail ||= "Google no encontró esa ocurrencia.";
+      }
+    } catch (e) {
+      failed.push(date);
+      detail ||= googleErrorMessage(e);
+    }
+  }
+  if (!failed.length) return null;
+  return `La serie se actualizó, pero no se pudo volver a quitar de Google ${
+    failed.length === 1 ? `la ocurrencia ya hecha del ${failed[0]}` : `las ocurrencias ya hechas del ${failed.join(", ")}`
+  } (${detail}) Usa «Reparar avisos».`;
 }
 
 /** Enciende, ajusta o apaga «Avisarme» de una tarea y sincroniza. */

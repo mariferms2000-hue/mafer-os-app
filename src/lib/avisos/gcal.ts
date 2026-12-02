@@ -216,6 +216,8 @@ const googlePort: CalendarPort = {
 
 const SIM_PREFIX = "sim_gcal_ev:";
 export const SIM_FAIL_KEY = "sim_gcal_falla";
+/** Solo pruebas: falla únicamente cancelar/restaurar una ocurrencia. */
+export const SIM_FAIL_INSTANCE_KEY = "sim_gcal_falla_ocurrencia";
 const SIM_AVISOS_ID = "sim-avisos";
 
 export type SimEvent = CalendarEventLite & {
@@ -241,7 +243,7 @@ async function simPut(e: SimEvent) {
   await setSetting(`${SIM_PREFIX}${e.calendarId}:${e.id}`, JSON.stringify(e));
 }
 
-function simFrom(calendarId: string, id: string, body: AvisoEventBody, prev?: SimEvent | null): SimEvent {
+function simFrom(calendarId: string, id: string, body: AvisoEventBody): SimEvent {
   return {
     id,
     calendarId,
@@ -253,7 +255,7 @@ function simFrom(calendarId: string, id: string, body: AvisoEventBody, prev?: Si
     aviso: true,
     recurring: Boolean(body.recurrence?.length),
     recurrence: body.recurrence ?? null,
-    cancelledDates: prev?.cancelledDates ?? [],
+    cancelledDates: [],
   };
 }
 
@@ -280,9 +282,10 @@ const simulatedPort: CalendarPort = {
   },
   async update(calendarId, eventId, body) {
     await simFailIfAsked();
-    const raw = await getSetting(`${SIM_PREFIX}${calendarId}:${eventId}`);
-    if (!raw) return "gone";
-    await simPut(simFrom(calendarId, eventId, body, JSON.parse(raw) as SimEvent));
+    if (!(await getSetting(`${SIM_PREFIX}${calendarId}:${eventId}`))) return "gone";
+    // Como Google real: actualizar el maestro NO conserva las ocurrencias
+    // canceladas (cambiar la hora las revive). syncAviso debe reaplicarlas.
+    await simPut(simFrom(calendarId, eventId, body));
     return "ok";
   },
   async remove(calendarId, eventId) {
@@ -310,6 +313,7 @@ const simulatedPort: CalendarPort = {
   },
   async setInstanceCancelled(calendarId, eventId, date, _time, cancelled) {
     await simFailIfAsked();
+    if ((await getSetting(SIM_FAIL_INSTANCE_KEY)) === "1") throw new Error("Fallo simulado de Google (modo de prueba).");
     const raw = await getSetting(`${SIM_PREFIX}${calendarId}:${eventId}`);
     if (!raw) return "gone";
     const e = JSON.parse(raw) as SimEvent;
