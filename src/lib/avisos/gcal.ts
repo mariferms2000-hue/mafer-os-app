@@ -6,6 +6,7 @@ import { getSetting, setSetting } from "@/lib/auth";
 import { TIMEZONE } from "@/lib/tz";
 import { isPreviewDeployment } from "@/lib/data-environment";
 import { calendarSuffix, getAuthedClient, isGoogleConfigured, isGoogleConnected } from "@/lib/google/calendar";
+import { zonedToUtc } from "@/lib/recurrence";
 import { AVISOS_CALENDAR_NAME, type AvisoEventBody, type CalendarEventLite } from "./logic";
 
 /**
@@ -42,6 +43,9 @@ export interface CalendarPort {
   listAll(calendarId: string): Promise<CalendarEventLite[]>;
   /** evento de prueba con una alerta «a la hora». */
   insertTest(calendarId: string, startIso: string, endIso: string, ref: string): Promise<string>;
+  /** Cancela (o restaura) UNA ocurrencia de una serie — la de `date` a la hora
+   *  `time` — sin tocar la serie ni las demás. «gone» si no se encontró. */
+  setInstanceCancelled(calendarId: string, eventId: string, date: string, time: string, cancelled: boolean): Promise<"ok" | "gone">;
 }
 
 export function isSimulatedGoogle(): boolean {
@@ -65,8 +69,13 @@ function lite(e: calendar_v3.Schema$Event): CalendarEventLite {
     start: e.start?.dateTime ?? e.start?.date ?? null,
     ref: p.maferOsRef ?? null,
     aviso: p.maferOsAviso === "1",
+    recurring: Boolean(e.recurrence?.length),
   };
 }
+
+/** Las excepciones de una serie (una ocurrencia cambiada) heredan las marcas
+ *  del maestro; no son eventos propios y nunca deben contarse como avisos. */
+const isOwnEvent = (e: calendar_v3.Schema$Event) => e.status !== "cancelled" && !e.recurringEventId;
 
 async function api() {
   const auth = await getAuthedClient();
@@ -147,7 +156,7 @@ const googlePort: CalendarPort = {
       privateExtendedProperty: [`maferOsRef=${ref}`, "maferOsAviso=1"],
       maxResults: 50,
     });
-    return (r.data.items ?? []).filter((e) => e.status !== "cancelled").map(lite);
+    return (r.data.items ?? []).filter(isOwnEvent).map(lite);
   },
   async listAll(calendarId) {
     const cal = await api();
@@ -155,7 +164,7 @@ const googlePort: CalendarPort = {
     let pageToken: string | undefined;
     do {
       const r = await cal.events.list({ calendarId, maxResults: 2500, pageToken, showDeleted: false });
-      for (const e of r.data.items ?? []) if (e.status !== "cancelled") out.push(lite(e));
+      for (const e of r.data.items ?? []) if (isOwnEvent(e)) out.push(lite(e));
       pageToken = r.data.nextPageToken ?? undefined;
     } while (pageToken);
     return out;
@@ -175,6 +184,32 @@ const googlePort: CalendarPort = {
     });
     return r.data.id!;
   },
+  async setInstanceCancelled(calendarId, eventId, date, time, cancelled) {
+    const cal = await api();
+    const at = zonedToUtc(date, time).getTime();
+    let items: calendar_v3.Schema$Event[];
+    try {
+      const r = await cal.events.instances({
+        calendarId,
+        eventId,
+        timeMin: new Date(at - 60_000).toISOString(),
+        timeMax: new Date(at + 60_000).toISOString(),
+        showDeleted: true,
+        maxResults: 5,
+      });
+      items = r.data.items ?? [];
+    } catch (e) {
+      if (isGone(e)) return "gone";
+      throw e;
+    }
+    const inst = items.find((i) => {
+      const o = i.originalStartTime?.dateTime ?? i.start?.dateTime;
+      return o ? new Date(o).getTime() === at : false;
+    });
+    if (!inst?.id) return "gone";
+    await cal.events.patch({ calendarId, eventId: inst.id, requestBody: { status: cancelled ? "cancelled" : "confirmed" } });
+    return "ok";
+  },
 };
 
 /* ── Simulado (previews y E2E) ───────────────────────────────────────────── */
@@ -183,7 +218,15 @@ const SIM_PREFIX = "sim_gcal_ev:";
 export const SIM_FAIL_KEY = "sim_gcal_falla";
 const SIM_AVISOS_ID = "sim-avisos";
 
-type SimEvent = CalendarEventLite & { calendarId: string; end: string | null; lead: number | null };
+export type SimEvent = CalendarEventLite & {
+  calendarId: string;
+  end: string | null;
+  lead: number | null;
+  /** la línea RRULE si es una serie */
+  recurrence?: string[] | null;
+  /** ocurrencias canceladas (YYYY-MM-DD) */
+  cancelledDates?: string[];
+};
 
 async function simFailIfAsked() {
   if ((await getSetting(SIM_FAIL_KEY)) === "1") throw new Error("Fallo simulado de Google (modo de prueba).");
@@ -198,7 +241,7 @@ async function simPut(e: SimEvent) {
   await setSetting(`${SIM_PREFIX}${e.calendarId}:${e.id}`, JSON.stringify(e));
 }
 
-function simFrom(calendarId: string, id: string, body: AvisoEventBody): SimEvent {
+function simFrom(calendarId: string, id: string, body: AvisoEventBody, prev?: SimEvent | null): SimEvent {
   return {
     id,
     calendarId,
@@ -208,6 +251,9 @@ function simFrom(calendarId: string, id: string, body: AvisoEventBody): SimEvent
     lead: body.reminders.overrides[0]?.minutes ?? null,
     ref: body.extendedProperties.private.maferOsRef,
     aviso: true,
+    recurring: Boolean(body.recurrence?.length),
+    recurrence: body.recurrence ?? null,
+    cancelledDates: prev?.cancelledDates ?? [],
   };
 }
 
@@ -234,8 +280,9 @@ const simulatedPort: CalendarPort = {
   },
   async update(calendarId, eventId, body) {
     await simFailIfAsked();
-    if (!(await getSetting(`${SIM_PREFIX}${calendarId}:${eventId}`))) return "gone";
-    await simPut(simFrom(calendarId, eventId, body));
+    const raw = await getSetting(`${SIM_PREFIX}${calendarId}:${eventId}`);
+    if (!raw) return "gone";
+    await simPut(simFrom(calendarId, eventId, body, JSON.parse(raw) as SimEvent));
     return "ok";
   },
   async remove(calendarId, eventId) {
@@ -261,10 +308,20 @@ const simulatedPort: CalendarPort = {
     await simPut({ id, calendarId, summary: "🔔 Prueba de avisos de Mafer OS", start: startIso, end: endIso, lead: 0, ref, aviso: true });
     return id;
   },
+  async setInstanceCancelled(calendarId, eventId, date, _time, cancelled) {
+    await simFailIfAsked();
+    const raw = await getSetting(`${SIM_PREFIX}${calendarId}:${eventId}`);
+    if (!raw) return "gone";
+    const e = JSON.parse(raw) as SimEvent;
+    if (!e.recurrence?.length) return "gone";
+    const rest = (e.cancelledDates ?? []).filter((d) => d !== date);
+    await simPut({ ...e, cancelledDates: cancelled ? [...rest, date].sort() : rest });
+    return "ok";
+  },
 };
 
 /** Para mostrar en Ajustes qué «enviaría» la app en modo simulado. */
-export async function simulatedEvents(): Promise<(CalendarEventLite & { calendarId: string; lead: number | null })[]> {
+export async function simulatedEvents(): Promise<SimEvent[]> {
   if (!isSimulatedGoogle()) return [];
   return (await simAll()).sort((a, b) => String(a.start).localeCompare(String(b.start)));
 }

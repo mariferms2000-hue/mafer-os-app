@@ -15,6 +15,7 @@ import { QuickViews } from "@/components/tasks/quick-views";
 import { TasksToolbar } from "@/components/tasks/tasks-toolbar";
 import { DEFAULT_VIEW, tareasUrl, type ToolbarState } from "@/components/tasks/tareas-url";
 import type { CardRow } from "@/lib/queries/today";
+import { rollRecurringCards } from "@/lib/recurring/series";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Tareas" };
@@ -84,6 +85,7 @@ export default async function TareasPage({
     x: (sp.x ?? "").split(",").filter(Boolean),
   };
   const d = today();
+  await rollRecurringCards(); // series: los días no completados se saltan
 
   const rows = await db
     .select({ card: schema.cards, projectTitle: schema.projects.title, columnKind: schema.columns.kind })

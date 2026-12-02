@@ -76,7 +76,7 @@ export async function exportAllJson() {
     });
   const [
     cardReminders, trips, focusSessions, focusPlants, focusSessionPlantAllocations,
-    progressCredits, gardenRewards, gardenPlantCare, recentViews,
+    progressCredits, gardenRewards, gardenPlantCare, recentViews, cardOccurrences,
   ] = await Promise.all([
     optional("cardReminders", db.select().from(schema.cardReminders)),
     optional("trips", db.select().from(schema.trips)),
@@ -87,6 +87,7 @@ export async function exportAllJson() {
     optional("gardenRewards", db.select().from(schema.gardenRewards)),
     optional("gardenPlantCare", db.select().from(schema.gardenPlantCare)),
     optional("recentViews", db.select().from(schema.recentViews)),
+    optional("cardOccurrences", db.select().from(schema.cardOccurrences)),
   ]);
   const settings = allSettings.filter((s) => !isSecretSettingKey(s.key));
   return {
@@ -103,7 +104,8 @@ export async function exportAllJson() {
       trips: trips.length, focusSessions: focusSessions.length, focusPlants: focusPlants.length,
       focusSessionPlantAllocations: focusSessionPlantAllocations.length,
       progressCredits: progressCredits.length, gardenRewards: gardenRewards.length,
-      gardenPlantCare: gardenPlantCare.length, recentViews: recentViews.length, settings: settings.length,
+      gardenPlantCare: gardenPlantCare.length, recentViews: recentViews.length, cardOccurrences: cardOccurrences.length,
+      settings: settings.length,
     },
     /** Claves de settings omitidas a propósito (solo los nombres, nunca el valor). */
     omittedSettings: allSettings.filter((s) => isSecretSettingKey(s.key)).map((s) => s.key),
@@ -112,7 +114,7 @@ export async function exportAllJson() {
       projects, boards, columns, cards, inbox, journal, learning, ideas,
       prompts, aiTools, agentsSkills, decisions, resources, events, priorities, reviews, cardReminders,
       trips, focusSessions, focusPlants, focusSessionPlantAllocations,
-      progressCredits, gardenRewards, gardenPlantCare, recentViews, settings,
+      progressCredits, gardenRewards, gardenPlantCare, recentViews, cardOccurrences, settings,
     },
   };
 }

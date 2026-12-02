@@ -16,6 +16,7 @@ import {
   ReviewShell, ReviewTaskRow, ReviewProjectRow, ReviewIdeaRow, ReviewLearnRow, ReviewResourceRow, StartReviewButton,
 } from "@/components/reviews/review-ui";
 import type { CardRow } from "@/lib/queries/today";
+import { rollRecurringCards } from "@/lib/recurring/series";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Revisión semanal" };
@@ -48,6 +49,7 @@ export default async function RevisionSemanalPage({
   const { paso: pasoParam } = await searchParams;
   const session = await getOpenReview("semanal");
   const d = today();
+  await rollRecurringCards(); // series: los días no completados se saltan
 
   if (!session) {
     const c = await getReviewCenter();
