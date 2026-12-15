@@ -10,10 +10,50 @@ import { syncCardToGoogle } from "@/lib/google/calendar";
 import { afterCardChange, avisosActive, avisoStateFor, removeAvisoBeforeDelete, setAviso, type AvisoState } from "@/lib/avisos/sync";
 import { DEFAULT_AVISO_TIME } from "@/lib/avisos/logic";
 import { progressAfterChange, type ProgressFeedback } from "@/lib/progress/credit";
+import {
+  eventMinutesFromForm,
+  firstPending,
+  seriesColumns,
+  seriesFromForm,
+  seriesOf,
+  seriesProblem,
+} from "@/lib/recurrence";
+import {
+  completeOccurrence,
+  endSeries,
+  isRecurring,
+  restoreSeries,
+  resumeSeries,
+  undoLastOccurrence,
+} from "@/lib/recurring/series";
 
 /** Resultado común de las acciones que pueden tocar un aviso de Google: si
  *  Google falló, el cambio de la tarea SÍ se guardó y `avisoError` lo explica. */
 export type AvisoFeedback = { avisoError?: string };
+
+/** Tarea recurrente: qué ocurrencia se completó (o deshizo) y cuál sigue.
+ *  `nextDue` null = era la última y la serie terminó. Nunca hay progreso. */
+export type RecurringFeedback = { recurring?: { date: string; nextDue: string | null } };
+
+/** id de la lista de un tipo en el tablero de la tarjeta (o null). */
+async function columnOfKind(boardId: string | null, kind: string): Promise<string | null> {
+  if (!boardId) return null;
+  const [col] = await db
+    .select({ id: schema.columns.id })
+    .from(schema.columns)
+    .where(and(eq(schema.columns.boardId, boardId), eq(schema.columns.kind, kind)))
+    .limit(1);
+  return col?.id ?? null;
+}
+
+/** Fechas ya completadas de una serie desde `from` (para no revivirlas). */
+async function doneSince(cardId: string, from: string): Promise<Set<string>> {
+  const rows = await db
+    .select({ date: schema.cardOccurrences.date })
+    .from(schema.cardOccurrences)
+    .where(eq(schema.cardOccurrences.cardId, cardId));
+  return new Set(rows.map((r) => r.date).filter((d) => d >= from));
+}
 
 function revalidateCardViews(projectId?: string | null) {
   revalidatePath("/");
@@ -45,6 +85,12 @@ export async function createCardAction(formData: FormData): Promise<({ id: strin
   const waitingFor = String(formData.get("waitingFor") ?? "").trim();
   const startTime = String(formData.get("startTime") ?? "").trim();
   const reminder = String(formData.get("reminder") ?? "").trim();
+  const series = seriesFromForm(formData);
+  const eventMinutes = eventMinutesFromForm(formData);
+  if (seriesProblem(series, startTime || null, eventMinutes ?? null)) {
+    // el formulario ya lo valida; si llega mal, la tarea se crea sin serie
+    if (series) series.interval = null;
+  }
   const wantsAviso = formData.get("aviso") === "1" && (await avisosActive());
   // «Avisarme» necesita hora: si la tarea no la trae, se usa la propuesta (9:00)
   if (wantsAviso && formData.get("dueDate") && !startTime) extras.startTime = DEFAULT_AVISO_TIME;
@@ -54,6 +100,8 @@ export async function createCardAction(formData: FormData): Promise<({ id: strin
   if (startTime) extras.startTime = startTime;
   if (reminder) extras.reminder = reminder;
   if (tags.length) extras.tags = tags;
+  if (series?.interval && series.start) Object.assign(extras, seriesColumns(series, today()));
+  if (eventMinutes) extras.eventMinutes = eventMinutes;
   if (Object.keys(extras).length) {
     await db.update(schema.cards).set(extras).where(eq(schema.cards.id, cardId));
   }
@@ -137,7 +185,7 @@ export async function getProjectColumnsAction(projectId: string) {
  *  - a «Sin proyecto» → se limpian tablero y lista, el resto de datos se conserva;
  *  - cambio de lista dentro del mismo proyecto → al final de la lista destino;
  *  - solo se toca completedAt si la tarjeta cambió a/desde una lista Terminado. */
-export async function saveTaskAction(formData: FormData): Promise<AvisoFeedback & ProgressFeedback> {
+export async function saveTaskAction(formData: FormData): Promise<AvisoFeedback & ProgressFeedback & RecurringFeedback> {
   await requireAuth();
   const id = String(formData.get("id"));
   const [card] = await db.select().from(schema.cards).where(eq(schema.cards.id, id)).limit(1);
@@ -221,6 +269,38 @@ export async function saveTaskAction(formData: FormData): Promise<AvisoFeedback 
     completedAt = newCol?.kind === "terminado" ? (card.completedAt ?? now()) : null;
   }
 
+  // Serie recurrente: «Repetir» solo cambia si el formulario lo envía.
+  const series = seriesFromForm(formData);
+  const eventMinutes = eventMinutesFromForm(formData);
+  const startTimeAfter = formData.has("startTime") ? String(formData.get("startTime") ?? "") || null : card.startTime;
+  if (seriesProblem(series, startTimeAfter, eventMinutes ?? card.eventMinutes ?? null)) {
+    throw new Error("La serie o la duración no son válidas.");
+  }
+  const wasRecurring = isRecurring(card);
+  const willRecur = series ? Boolean(series.interval) : wasRecurring;
+  let seriesCols: Partial<typeof schema.cards.$inferInsert> = {};
+  let dueDate = nul("dueDate");
+  if (series && willRecur) {
+    const cols = seriesColumns(series, today());
+    seriesCols = { recurrence: cols.recurrence, recurrenceStart: cols.recurrenceStart, recurrenceUntil: cols.recurrenceUntil };
+    const unchanged =
+      card.recurrence === cols.recurrence && card.recurrenceStart === cols.recurrenceStart && card.recurrenceUntil === cols.recurrenceUntil;
+    // misma serie: la fecha pendiente no cambia; serie nueva o editada: la
+    // primera ocurrencia desde hoy que no esté ya completada
+    const s = seriesOf({ ...card, ...seriesCols });
+    dueDate = unchanged && card.dueDate ? card.dueDate : (s ? (firstPending(s, today(), await doneSince(id, today())) ?? s.start) : dueDate);
+  } else if (series && !willRecur) {
+    seriesCols = { recurrence: null, recurrenceStart: null, recurrenceUntil: null };
+  }
+  // En una serie, mover a/desde Terminado completa o deshace UNA ocurrencia:
+  // la tarjeta se queda en su lista (ver más abajo).
+  const recurringColumnChange = wasRecurring && willRecur && completedAt !== card.completedAt;
+  if (recurringColumnChange) {
+    completedAt = card.completedAt;
+    columnId = card.columnId;
+    position = card.position;
+  }
+
   await db
     .update(schema.cards)
     .set({
@@ -230,8 +310,10 @@ export async function saveTaskAction(formData: FormData): Promise<AvisoFeedback 
       priority: str("priority"),
       duration: formData.has("duration") ? normalizeDuration(String(formData.get("duration"))) : undefined,
       energy: formData.has("energy") ? normalizeEnergy(String(formData.get("energy"))) : undefined,
-      dueDate: nul("dueDate"),
+      dueDate,
       startTime: nul("startTime"),
+      ...seriesCols,
+      eventMinutes,
       reminder: nul("reminder"),
       nextAction: str("nextAction"),
       blockedReason: str("blockedReason"),
@@ -263,14 +345,26 @@ export async function saveTaskAction(formData: FormData): Promise<AvisoFeedback 
     // comportamiento anterior, sin cambios mientras los avisos no se activen
     await syncCardToGoogle(id).catch(() => {});
   }
-  // mover el detalle a/desde Terminado también completa/reabre: mismo progreso
-  const progress = await progressAfterChange(id, Boolean(card.completedAt), Boolean(completedAt));
+  let recurring: RecurringFeedback["recurring"];
+  if (recurringColumnChange) {
+    const [fresh] = await db.select().from(schema.cards).where(eq(schema.cards.id, id)).limit(1);
+    const requested = requestedColumn ?? null;
+    const r = card.completedAt
+      ? ((await undoLastOccurrence(fresh, requested)) ?? (await resumeSeries(fresh, requested)))
+      : await completeOccurrence(fresh, requested);
+    if (r) recurring = { date: r.date, nextDue: r.nextDue };
+    avisoError ??= r?.avisoError;
+  }
+  // mover el detalle a/desde Terminado también completa/reabre: mismo progreso.
+  // Las tareas recurrentes no generan créditos del Jardín.
+  const progress =
+    wasRecurring || willRecur ? {} : await progressAfterChange(id, Boolean(card.completedAt), Boolean(completedAt));
   revalidateCardViews(card.projectId);
   if (projectId !== card.projectId) {
     if (projectId) revalidatePath(`/proyectos/${projectId}`);
     revalidatePath("/proyectos");
   }
-  return { avisoError, ...progress };
+  return { avisoError, recurring, ...progress };
 }
 
 export async function setChecklistAction(id: string, checklist: { id: string; text: string; done: boolean }[]) {
@@ -287,7 +381,7 @@ export async function moveCardAction(input: {
   toColumnId: string;
   orderedIds: string[]; // ids en la columna destino, en orden final
   fromOrderedIds?: string[]; // ids restantes en la columna origen (si cambió de columna)
-}): Promise<AvisoFeedback & ProgressFeedback> {
+}): Promise<AvisoFeedback & ProgressFeedback & RecurringFeedback> {
   await requireAuth();
   const [card] = await db.select().from(schema.cards).where(eq(schema.cards.id, input.cardId)).limit(1);
   if (!card) return {};
@@ -296,6 +390,16 @@ export async function moveCardAction(input: {
   if (!col) return {};
 
   const done = col.kind === "terminado";
+  if (isRecurring(card) && Boolean(card.completedAt) !== done) {
+    // Serie: arrastrar a Terminado completa la ocurrencia pendiente y la
+    // tarjeta vuelve a su lista (salvo que fuera la última); sacarla de
+    // Terminado deshace el último completado. Nunca da créditos.
+    const r = done
+      ? await completeOccurrence(card, input.toColumnId)
+      : ((await undoLastOccurrence(card, input.toColumnId)) ?? (await resumeSeries(card, input.toColumnId)));
+    revalidateCardViews(card.projectId);
+    return { avisoError: r?.avisoError, recurring: r ? { date: r.date, nextDue: r.nextDue } : undefined };
+  }
   await db
     .update(schema.cards)
     .set({
@@ -330,7 +434,7 @@ export async function completeCardAction(
   complete: boolean,
   restorePriorityAt?: number | null,
   undoRewardId?: string | null
-): Promise<{ freedPriorityAt: number | null } & AvisoFeedback & ProgressFeedback> {
+): Promise<{ freedPriorityAt: number | null } & AvisoFeedback & ProgressFeedback & RecurringFeedback> {
   await requireAuth();
   const [card] = await db.select().from(schema.cards).where(eq(schema.cards.id, id)).limit(1);
   if (!card) return { freedPriorityAt: null };
@@ -355,6 +459,19 @@ export async function completeCardAction(
     if (existing.length < 3 && !existing.some((p) => p.cardId === id)) {
       await db.insert(schema.todayPriorities).values({ id: uid(), date: d, cardId: id, position: restorePriorityAt });
     }
+  }
+
+  if (isRecurring(card)) {
+    // Completar = la ocurrencia pendiente; la serie y las futuras siguen.
+    // Reabrir/Deshacer = el último completado. Sin créditos del Jardín.
+    const r = complete
+      ? await completeOccurrence(card, await columnOfKind(card.boardId, "terminado"))
+      : await (async () => {
+          const reopenAt = await columnOfKind(card.boardId, "proximo");
+          return (await undoLastOccurrence(card, reopenAt)) ?? (card.completedAt ? await resumeSeries(card, reopenAt) : null);
+        })();
+    revalidateCardViews(card.projectId);
+    return { freedPriorityAt, avisoError: r?.avisoError, recurring: r ? { date: r.date, nextDue: r.nextDue } : undefined };
   }
 
   let columnId = card.columnId;
@@ -389,6 +506,16 @@ export async function rescheduleCardAction(id: string, dueDate: string | null): 
   await requireAuth();
   const [card] = await db.select().from(schema.cards).where(eq(schema.cards.id, id)).limit(1);
   if (!card) return {};
+  const s = seriesOf(card);
+  if (s) {
+    // Serie: reprogramar = saltar hasta la ocurrencia de esa fecha (o la
+    // siguiente). «Sin fecha» no aplica: la serie siempre tiene una pendiente.
+    if (!dueDate) return {};
+    const next = firstPending(s, dueDate > today() ? dueDate : today(), await doneSince(id, today()));
+    if (next) await db.update(schema.cards).set({ dueDate: next, updatedAt: now() }).where(eq(schema.cards.id, id));
+    revalidateCardViews(card.projectId);
+    return {};
+  }
   await db.update(schema.cards).set({ dueDate, updatedAt: now() }).where(eq(schema.cards.id, id));
   const avisoError = await afterCardChange(id);
   revalidateCardViews(card.projectId);
@@ -529,4 +656,38 @@ export async function createCardInColumnAction(formData: FormData) {
     updatedAt: t,
   });
   revalidateCardViews(board.projectId);
+}
+
+/* ── Series recurrentes ──────────────────────────────── */
+
+export type EndSeriesResult = AvisoFeedback & {
+  ok: boolean;
+  /** para Deshacer: cómo estaba la serie */
+  prev?: { until: string | null; dueDate: string | null; completedAt: string | null; columnId: string | null };
+};
+
+/** «Terminar serie desde hoy»: las ocurrencias pasadas se conservan (en la app
+ *  y en Google), las futuras desaparecen y la tarea se cierra sin crédito. */
+export async function endSeriesAction(id: string): Promise<EndSeriesResult> {
+  await requireAuth();
+  const [card] = await db.select().from(schema.cards).where(eq(schema.cards.id, id)).limit(1);
+  if (!card || !isRecurring(card)) return { ok: false };
+  const r = await endSeries(card, card.completedAt ? null : await columnOfKind(card.boardId, "terminado"));
+  revalidateCardViews(card.projectId);
+  return r ? { ok: true, prev: r.prev, avisoError: r.avisoError } : { ok: false };
+}
+
+/** Deshacer «Terminar serie». */
+export async function restoreSeriesAction(id: string, prev: NonNullable<EndSeriesResult["prev"]>): Promise<AvisoFeedback> {
+  await requireAuth();
+  const [card] = await db.select().from(schema.cards).where(eq(schema.cards.id, id)).limit(1);
+  if (!card || !isRecurring(card)) return {};
+  const avisoError = await restoreSeries(id, {
+    until: typeof prev?.until === "string" ? prev.until : null,
+    dueDate: typeof prev?.dueDate === "string" ? prev.dueDate : card.dueDate,
+    completedAt: typeof prev?.completedAt === "string" ? prev.completedAt : null,
+    columnId: typeof prev?.columnId === "string" ? prev.columnId : card.columnId,
+  });
+  revalidateCardViews(card.projectId);
+  return { avisoError };
 }

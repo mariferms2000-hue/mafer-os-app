@@ -1,11 +1,13 @@
 import "server-only";
-import { eq, inArray, isNotNull } from "drizzle-orm";
+import { and, eq, gte, inArray, isNotNull } from "drizzle-orm";
 import { db, now, schema, today } from "@/lib/db";
 import { getSetting, setSetting } from "@/lib/auth";
-import { calendarPort, type CalendarKind } from "./gcal";
+import { calendarPort, type CalendarKind, type CalendarPort } from "./gcal";
+import { isOccurrence, type Series } from "@/lib/recurrence";
 import {
   DEFAULT_AVISO_TIME,
   avisoEventBody,
+  avisoInPast,
   cardRef,
   desiredAviso,
   googleErrorMessage,
@@ -96,8 +98,9 @@ export async function syncAviso(cardId: string): Promise<SyncResult> {
   if (!row) return { ok: true };
   const card = await loadCard(cardId);
   let when = desiredAviso(card, row);
-  // una fecha ya pasada no estrena evento (no sonaría); si ya lo tenía, se conserva
-  if (when && when.date < today() && !row.gcalEventId) when = null;
+  // una fecha ya pasada no estrena evento (no sonaría); si ya lo tenía, se conserva.
+  // Una serie solo «ya pasó» cuando terminó.
+  if (when && avisoInPast(when, today()) && !row.gcalEventId) when = null;
   try {
     const port = await ensureConnected();
     if (!when || !card) {
@@ -111,17 +114,37 @@ export async function syncAviso(cardId: string): Promise<SyncResult> {
       // el calendario de avisos se volvió a crear: el evento viejo sobra
       await port.remove(row.calendarId, row.gcalEventId);
     }
+    const wantsSeries = Boolean(body.recurrence);
     let id = row.calendarId === cal ? row.gcalEventId : null;
-    if (id && (await port.update(cal, id, body)) === "gone") id = null;
+    if (id) {
+      // Una tarea que pasa de aviso único a serie (o al revés) estrena evento:
+      // Google no convierte bien uno en otro con un update.
+      const fresh = await port.get(cal, id);
+      if (!fresh) id = null;
+      else if (Boolean(fresh.recurring) !== wantsSeries) {
+        await port.remove(cal, id);
+        id = null;
+      } else if ((await port.update(cal, id, body)) === "gone") id = null;
+    }
     if (!id) {
       const found = await port.findAvisos(cal, cardRef(cardId));
-      if (found.length) {
-        id = found[0].id;
+      const same = found.filter((f) => Boolean(f.recurring) === wantsSeries);
+      if (same.length) {
+        id = same[0].id;
         await port.update(cal, id, body);
-        for (const extra of found.slice(1)) await port.remove(cal, extra.id);
       } else {
         id = await port.insert(cal, body);
       }
+      for (const extra of found) if (extra.id !== id) await port.remove(cal, extra.id);
+    }
+    // Google descarta las ocurrencias canceladas al cambiar el maestro (visto
+    // en la prueba real: cambiar la hora las revive). Se vuelven a aplicar
+    // SIEMPRE tras actualizar o recrear la serie; si alguna falla, el aviso NO
+    // queda como sincronizado y «Reparar avisos» lo reintenta.
+    const reapplyError = when.series ? await reapplyCancellations(port, cal, id, cardId, when.series, when.time) : null;
+    if (reapplyError) {
+      await saveRow(cardId, { calendarId: cal, gcalEventId: id, lastError: reapplyError });
+      return { ok: false, error: reapplyError };
     }
     await saveRow(cardId, { calendarId: cal, gcalEventId: id, lastError: null, lastSyncedAt: now() });
     return { ok: true };
@@ -130,6 +153,52 @@ export async function syncAviso(cardId: string): Promise<SyncResult> {
     await saveRow(cardId, { lastError: error });
     return { ok: false, error };
   }
+}
+
+/**
+ * Vuelve a cancelar en Google las ocurrencias que Mafer OS tiene como
+ * completadas antes de su hora (`gcal_cancelled`), usando la serie y la hora
+ * ACTUALES. Solo las de hoy en adelante (las pasadas ya no pueden sonar, y así
+ * el número de llamadas no crece con el historial) y solo si la fecha sigue
+ * siendo una ocurrencia válida de la serie (inicio, fin e intervalo). Devuelve
+ * el mensaje de error si alguna no se pudo cancelar, o null.
+ */
+async function reapplyCancellations(
+  port: CalendarPort,
+  calendarId: string,
+  eventId: string,
+  cardId: string,
+  series: Series,
+  time: string
+): Promise<string | null> {
+  const rows = await db
+    .select({ date: schema.cardOccurrences.date })
+    .from(schema.cardOccurrences)
+    .where(
+      and(
+        eq(schema.cardOccurrences.cardId, cardId),
+        eq(schema.cardOccurrences.gcalCancelled, true),
+        gte(schema.cardOccurrences.date, today())
+      )
+    );
+  const failed: string[] = [];
+  let detail = "";
+  for (const { date } of rows) {
+    if (!isOccurrence(series, date)) continue; // ya no pertenece a la serie actual
+    try {
+      if ((await port.setInstanceCancelled(calendarId, eventId, date, time, true)) !== "ok") {
+        failed.push(date);
+        detail ||= "Google no encontró esa ocurrencia.";
+      }
+    } catch (e) {
+      failed.push(date);
+      detail ||= googleErrorMessage(e);
+    }
+  }
+  if (!failed.length) return null;
+  return `La serie se actualizó, pero no se pudo volver a quitar de Google ${
+    failed.length === 1 ? `la ocurrencia ya hecha del ${failed[0]}` : `las ocurrencias ya hechas del ${failed.join(", ")}`
+  } (${detail}) Usa «Reparar avisos».`;
 }
 
 /** Enciende, ajusta o apaga «Avisarme» de una tarea y sincroniza. */
@@ -178,6 +247,27 @@ export async function removeAvisoBeforeDelete(cardIds: string[]): Promise<SyncRe
     await db.delete(schema.cardReminders).where(eq(schema.cardReminders.cardId, row.cardId));
   }
   return error ? { ok: false, error: `${error} El aviso quedó en Google; aparecerá en Ajustes → Avisos para limpiarlo.` } : { ok: true };
+}
+
+/** Cancela (o restaura) en Google UNA ocurrencia de la serie de una tarea, sin
+ *  tocar la serie. Devuelve si se cambió algo; un fallo se informa sin romper
+ *  el completado (la ocurrencia simplemente sonará). */
+export async function setAvisoOccurrenceCancelled(
+  cardId: string,
+  date: string,
+  cancelled: boolean
+): Promise<{ changed: boolean; error?: string }> {
+  if (!(await avisosActive())) return { changed: false };
+  const row = await getAvisoRow(cardId);
+  const card = await loadCard(cardId);
+  if (!row?.gcalEventId || !row.calendarId || !card?.startTime || !card.recurrence) return { changed: false };
+  try {
+    const port = await ensureConnected();
+    const r = await port.setInstanceCancelled(row.calendarId, row.gcalEventId, date, card.startTime, cancelled);
+    return { changed: r === "ok" };
+  } catch (e) {
+    return { changed: false, error: googleErrorMessage(e) };
+  }
 }
 
 /** Lo que llaman las acciones de tareas tras cada cambio. Devuelve el mensaje

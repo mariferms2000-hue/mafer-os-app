@@ -18,7 +18,24 @@ import type { CalendarEventLite } from "@/lib/avisos/logic";
 import { useToast } from "@/components/ui/toast";
 import { TIMEZONE } from "@/lib/tz";
 
-type SimEvent = CalendarEventLite & { calendarId: string; lead: number | null };
+type SimEvent = CalendarEventLite & {
+  calendarId: string;
+  lead: number | null;
+  end?: string | null;
+  recurrence?: string[] | null;
+  cancelledDates?: string[];
+};
+
+/** «Serie: cada día hasta 20261231T…» en palabras, para el simulador. */
+function simSeries(e: SimEvent): string {
+  const line = e.recurrence?.[0];
+  if (!line) return "";
+  const n = Number(/INTERVAL=(\d+)/.exec(line)?.[1] ?? 1);
+  const until = /UNTIL=(\d{4})(\d{2})(\d{2})/.exec(line);
+  const cada = n === 1 ? "cada día" : `cada ${n} días`;
+  // UNTIL va en UTC: 23:59 de México cae en la madrugada del día siguiente
+  return ` · 🔁 serie ${cada}${until ? ` (UNTIL ${until[1]}-${until[2]}-${until[3]} UTC)` : " sin fin"}`;
+}
 
 const fmt = (iso: string | null) => {
   if (!iso) return "—";
@@ -432,7 +449,10 @@ export function AvisosPanel({ o, simEvents }: { o: AvisosOverview; simEvents: Si
                 <li key={`${e.calendarId}:${e.id}`} className="text-stone" data-testid="avisos-sim-event">
                   <span className="chip !min-h-6 text-xs mr-1.5">{e.calendarId === "sim-avisos" ? "Mafer OS · Avisos" : "Mafer OS"}</span>
                   {e.summary} · {fmt(e.start)}
+                  {e.end ? `–${String(e.end).slice(11, 16)}` : ""}
                   {e.lead !== null && e.aviso ? ` · alerta ${e.lead === 0 ? "a la hora" : `${e.lead} min antes`}` : ""}
+                  {simSeries(e)}
+                  {e.cancelledDates?.length ? ` · ocurrencias canceladas: ${e.cancelledDates.join(", ")}` : ""}
                 </li>
               ))}
             </ul>

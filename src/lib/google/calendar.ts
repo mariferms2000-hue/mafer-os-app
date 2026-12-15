@@ -151,6 +151,9 @@ export async function syncCardToGoogle(cardId: string): Promise<string | null> {
   if (!auth) return null;
   const [card] = await db.select().from(schema.cards).where(eq(schema.cards.id, cardId)).limit(1);
   if (!card) return null;
+  // Las tareas recurrentes solo van a Google como UNA serie, por el sistema
+  // nuevo de avisos. El sistema anterior no las toca (ni crea ni borra).
+  if (card.recurrence) return null;
 
   // Sin recordatorio o sin fecha → si había evento en Google, se elimina.
   const wants = card.reminder?.startsWith("gcal") && card.dueDate;
@@ -223,7 +226,8 @@ export async function resyncGoogle(): Promise<{ eventos: number; tarjetas: numbe
         eq(schema.cards.archived, false),
         isNull(schema.cards.completedAt),
         like(schema.cards.reminder, "gcal%"),
-        gte(schema.cards.dueDate, hoy)
+        gte(schema.cards.dueDate, hoy),
+        isNull(schema.cards.recurrence)
       )
     );
   for (const c of tarjetas) await syncCardToGoogle(c.id).catch(() => {});

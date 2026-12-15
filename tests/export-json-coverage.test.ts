@@ -131,8 +131,8 @@ describe("exportAllJson — respaldo completo", () => {
     await expect(exportAllJson()).rejects.toThrow("Failed query");
   });
 
-  it("detecta las 26 tablas del schema", () => {
-    expect(new Set(schemaTables).size).toBe(26);
+  it("detecta las 27 tablas del schema (0005 sumó card_occurrences)", () => {
+    expect(new Set(schemaTables).size).toBe(27);
   });
 });
 

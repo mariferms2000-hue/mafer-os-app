@@ -36,6 +36,9 @@ export function withProgress(
   failed = `${base} · No se pudo actualizar el progreso.`
 ): ProgressToast {
   const fb = (res ?? {}) as ProgressFeedback;
+  // Tarea recurrente: se completó UNA ocurrencia (sin progreso del Jardín)
+  const rec = (res as { recurring?: { date: string; nextDue: string | null } } | null)?.recurring;
+  if (rec) return { message: recurringMessage(rec.nextDue) };
   if (fb.progressFailed) return { tone: "warn", message: failed, link };
   const p = fb.progress;
   if (p?.reward) {
@@ -44,6 +47,18 @@ export function withProgress(
   }
   if (p?.delta === 1) return { message: base, link, progress: { count: p.count, goal: p.goal, grow: p.count - 1 } };
   return { message: base, link };
+}
+
+/** «Hecha ✓ · Sigue el mar 2 dic» o, si era la última, «la serie terminó». */
+export function recurringMessage(nextDue: string | null): string {
+  if (!nextDue) return "Última de la serie hecha ✓ · La serie terminó.";
+  const d = new Date(`${nextDue}T12:00:00Z`).toLocaleDateString("es-MX", {
+    timeZone: "UTC",
+    weekday: "short",
+    day: "numeric",
+    month: "short",
+  });
+  return `Hecha ✓ · La serie sigue: próxima el ${d}.`;
 }
 
 /** Recompensa ganada con este completado: Deshacer la pasa para revocarla. */

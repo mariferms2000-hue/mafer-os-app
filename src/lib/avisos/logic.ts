@@ -1,4 +1,5 @@
 import { TIMEZONE, addDays } from "@/lib/tz";
+import { DEFAULT_EVENT_MINUTES, normalizeEventMinutes, rruleLine, seriesOf, type Series } from "@/lib/recurrence";
 
 /**
  * Avisos de tareas en Google Calendar (Bloque 3) — reglas puras, sin Google ni
@@ -26,7 +27,8 @@ export const LEAD_OPTIONS = [
 
 export const DEFAULT_LEAD = 0;
 export const DEFAULT_AVISO_TIME = "09:00";
-export const AVISO_DURATION_MIN = 15;
+/** Duración cuando la tarea no tiene una propia (`cards.event_minutes`). */
+export const AVISO_DURATION_MIN = DEFAULT_EVENT_MINUTES;
 export const AVISOS_CALENDAR_NAME = "Mafer OS · Avisos";
 
 export function normalizeLead(v: unknown): number {
@@ -57,17 +59,49 @@ export type AvisoCard = {
   startTime: string | null;
   completedAt: string | null;
   archived: boolean | null;
+  recurrence?: string | null;
+  recurrenceStart?: string | null;
+  recurrenceUntil?: string | null;
+  eventMinutes?: number | null;
 };
 
-export type AvisoWhen = { date: string; time: string; lead: number };
+/** `series` presente = un único evento recurrente en Google (no uno por día). */
+export type AvisoWhen = { date: string; time: string; lead: number; minutes: number; series?: Series };
 
 /** ¿Debe existir el evento en Google ahora mismo? Sin fila no hay aviso; con
- *  fila, solo si la tarea está abierta y tiene fecha y hora. */
+ *  fila, solo si la tarea está abierta y tiene fecha y hora.
+ *
+ *  Serie recurrente: el evento nace en el inicio FIJO de la serie (no en la
+ *  próxima ocurrencia) y se conserva aunque la serie termine o se cancele —
+ *  su `UNTIL` guarda el historial. Solo desaparece si la tarea se archiva,
+ *  pierde la hora o la serie no tiene ni una ocurrencia (cancelada antes de
+ *  empezar). */
 export function desiredAviso(card: AvisoCard | null, row: { leadMinutes: number } | null): AvisoWhen | null {
   if (!card || !row) return null;
+  const minutes = normalizeEventMinutes(card.eventMinutes) ?? AVISO_DURATION_MIN;
+  const series = card.recurrence
+    ? seriesOf({
+        recurrence: card.recurrence,
+        recurrenceStart: card.recurrenceStart ?? null,
+        recurrenceUntil: card.recurrenceUntil ?? null,
+        dueDate: card.dueDate,
+      })
+    : null;
+  if (series) {
+    if (card.archived || !card.startTime) return null;
+    if (series.until && series.until < series.start) return null;
+    return { date: series.start, time: card.startTime, lead: normalizeLead(row.leadMinutes), minutes, series };
+  }
   if (card.completedAt || card.archived) return null;
   if (!card.dueDate || !card.startTime) return null;
-  return { date: card.dueDate, time: card.startTime, lead: normalizeLead(row.leadMinutes) };
+  return { date: card.dueDate, time: card.startTime, lead: normalizeLead(row.leadMinutes), minutes };
+}
+
+/** ¿Ya no puede sonar? Sirve para no ESTRENAR un evento en el pasado. Una
+ *  serie solo está en el pasado cuando ya terminó. */
+export function avisoInPast(when: AvisoWhen, today: string): boolean {
+  if (when.series) return Boolean(when.series.until && when.series.until < today);
+  return when.date < today;
 }
 
 /** Por qué una tarea con «Avisarme» no tiene evento ahora (para mostrarlo). */
@@ -97,12 +131,14 @@ export type AvisoEventBody = {
   end: { dateTime: string; timeZone: string };
   transparency: "transparent";
   reminders: { useDefault: false; overrides: { method: "popup"; minutes: number }[] };
+  /** solo en series: una línea RRULE (diaria / cada N días, con UNTIL en UTC) */
+  recurrence?: string[];
   extendedProperties: { private: { maferOsRef: string; maferOsAviso: "1" } };
 };
 
 /** Cuerpo del evento de Google para el aviso de una tarea. */
 export function avisoEventBody(card: { id: string; title: string }, when: AvisoWhen, appUrl: string): AvisoEventBody {
-  const end = addMinutes(when.date, when.time, AVISO_DURATION_MIN);
+  const end = addMinutes(when.date, when.time, when.minutes);
   return {
     summary: `🔔 ${card.title}`,
     description: `Aviso de Mafer OS. Abrir la tarea: ${appUrl.replace(/\/$/, "")}/?abrir=${card.id}`,
@@ -111,6 +147,7 @@ export function avisoEventBody(card: { id: string; title: string }, when: AvisoW
     // un aviso no ocupa tiempo: no marca «ocupada» en la agenda
     transparency: "transparent",
     reminders: { useDefault: false, overrides: [{ method: "popup", minutes: when.lead }] },
+    ...(when.series ? { recurrence: [rruleLine(when.series)] } : {}),
     extendedProperties: { private: { maferOsRef: cardRef(card.id), maferOsAviso: "1" } },
   };
 }
@@ -125,6 +162,8 @@ export type CalendarEventLite = {
   start: string | null; // YYYY-MM-DD o ISO
   ref: string | null; // extendedProperties.private.maferOsRef
   aviso: boolean; // extendedProperties.private.maferOsAviso === "1"
+  /** es el evento maestro de una serie recurrente */
+  recurring?: boolean;
 };
 
 export type MoveItem = {

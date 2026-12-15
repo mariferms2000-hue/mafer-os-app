@@ -6,6 +6,9 @@ import { createCardAction } from "@/lib/actions/cards";
 import { avisosEnabledAction } from "@/lib/actions/avisos";
 import { DEFAULT_LEAD } from "@/lib/avisos/logic";
 import { AvisoFields, avisoFormProblem } from "./aviso-fields";
+import { RepeatFields, EventMinutesField } from "./recurrence-fields";
+import { eventMinutesFromForm, seriesFromForm, seriesProblem } from "@/lib/recurrence";
+import { today as todayMx } from "@/lib/tz";
 import { warnAviso } from "./aviso-toast";
 import { ClassifyStep } from "./classify-step";
 import { useToast } from "@/components/ui/toast";
@@ -55,6 +58,10 @@ export function NewTaskModal({
   const [aviso, setAviso] = useState(false);
   const [lead, setLead] = useState(DEFAULT_LEAD);
   const [proposed, setProposed] = useState(false);
+  const [repeat, setRepeat] = useState(false);
+  const [every, setEvery] = useState(1);
+  const [until, setUntil] = useState("");
+  const [eventMinutes, setEventMinutes] = useState<number | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -92,7 +99,9 @@ export function NewTaskModal({
             action={(fd) => {
               const title = String(fd.get("title") ?? "").trim();
               if (!title || busy.current) return;
-              const problem = avisosOn ? avisoFormProblem(fd) : null;
+              const problem =
+                (avisosOn ? avisoFormProblem(fd) : null) ??
+                seriesProblem(seriesFromForm(fd), String(fd.get("startTime") ?? "") || null, eventMinutesFromForm(fd) ?? null);
               if (problem) {
                 toast.show({ tone: "warn", message: problem });
                 return;
@@ -164,7 +173,7 @@ export function NewTaskModal({
                     </select>
                   </div>
                   <div>
-                    <label className="label" htmlFor="nt-date">Fecha (opcional)</label>
+                    <label className="label" htmlFor="nt-date">{repeat ? "Empieza" : "Fecha (opcional)"}</label>
                     <input id="nt-date" name="dueDate" type="date" className="input" value={dueDate} onChange={(e) => setDueDate(e.target.value)} data-testid="new-task-date" />
                   </div>
                   <div>
@@ -212,6 +221,25 @@ export function NewTaskModal({
                       </select>
                     </div>
                   )}
+                  <div className="col-span-2">
+                    <span className="label">Duración del bloque</span>
+                    <EventMinutesField value={eventMinutes} onChange={setEventMinutes} startTime={startTime} />
+                  </div>
+                  <div className="col-span-2">
+                    <span className="label">Repetir</span>
+                    <RepeatFields
+                      on={repeat}
+                      onToggle={(v) => {
+                        setRepeat(v);
+                        // una serie necesita inicio: si no hay fecha, empieza hoy
+                        if (v && !dueDate) setDueDate(todayMx());
+                      }}
+                      every={every}
+                      onEvery={setEvery}
+                      until={until}
+                      onUntil={setUntil}
+                    />
+                  </div>
                   <div>
                     <label className="label" htmlFor="nt-blocked">Bloqueada por…</label>
                     <input id="nt-blocked" name="blockedReason" className="input" />

@@ -1,4 +1,4 @@
-import { pgTable, text, integer, boolean, jsonb, index } from "drizzle-orm/pg-core";
+import { pgTable, text, integer, boolean, jsonb, index, primaryKey } from "drizzle-orm/pg-core";
 
 /** Clave-valor para configuración local: hash de contraseña, nombre, energía del día,
  *  tokens de Google (solo servidor), estado del onboarding. */
@@ -74,6 +74,14 @@ export const cards = pgTable("cards", {
   isStarter: boolean("is_starter").default(false),
   archived: boolean("archived").default(false),
   completedAt: text("completed_at"),
+  // Serie recurrente (dic 2026, migración 0005) — ver src/lib/recurrence.ts.
+  // null en las cuatro = tarea normal, exactamente como antes.
+  recurrence: text("recurrence"), // "FREQ=DAILY;INTERVAL=n"
+  recurrenceStart: text("recurrence_start"), // YYYY-MM-DD, inicio fijo de la serie
+  recurrenceUntil: text("recurrence_until"), // YYYY-MM-DD, último día incluido; null = sin fin
+  // Duración del bloque en minutos (aviso de Google y calendario). NO es
+  // `duration` (la estimación under_10…). null = 15 min, como hasta ahora.
+  eventMinutes: integer("event_minutes"),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 });
@@ -360,6 +368,20 @@ export const cardReminders = pgTable("card_reminders", {
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 });
+
+/** Ocurrencias COMPLETADAS de una tarea recurrente (dic 2026). Las pendientes
+ *  nunca se guardan: el calendario las calcula. Referencia lógica a cards, sin
+ *  FK (como card_reminders).
+ *  - prev_due: la fecha pendiente antes de completar, para «Deshacer».
+ *  - gcal_cancelled: se canceló esa ocurrencia en Google (se completó antes de
+ *    su hora); deshacer la restaura. */
+export const cardOccurrences = pgTable("card_occurrences", {
+  cardId: text("card_id").notNull(),
+  date: text("date").notNull(),
+  completedAt: text("completed_at").notNull(),
+  prevDue: text("prev_due"),
+  gcalCancelled: boolean("gcal_cancelled").notNull().default(false),
+}, (table) => [primaryKey({ columns: [table.cardId, table.date] })]);
 
 /** Progreso por tareas completadas (oct 2026). Una fila = esa tarea ya dio su
  *  punto, para siempre: `card_id` es la llave, así que completar → reabrir →

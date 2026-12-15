@@ -53,7 +53,7 @@ describe("anticipación", () => {
 describe("¿debe existir el aviso en Google?", () => {
   it("solo con «Avisarme», tarea abierta, fecha y hora", () => {
     const row = { leadMinutes: 10 };
-    expect(desiredAviso(card("a"), row)).toEqual({ date: "2026-10-23", time: "10:30", lead: 10 });
+    expect(desiredAviso(card("a"), row)).toEqual({ date: "2026-10-23", time: "10:30", lead: 10, minutes: 15 });
     expect(desiredAviso(card("a"), null)).toBeNull(); // poner fecha/hora no enciende el aviso
     expect(desiredAviso(card("a", { completedAt: "2026-10-21T10:00:00Z" }), row)).toBeNull();
     expect(desiredAviso(card("a", { archived: true }), row)).toBeNull();
@@ -71,7 +71,7 @@ describe("¿debe existir el aviso en Google?", () => {
 
 describe("evento del aviso", () => {
   it("evento corto de 15 min, hora de México, alerta explícita y marcas verificables", () => {
-    const b = avisoEventBody({ id: "c1", title: "Pagar la renta" }, { date: "2026-10-23", time: "10:30", lead: 30 }, URL);
+    const b = avisoEventBody({ id: "c1", title: "Pagar la renta" }, { date: "2026-10-23", time: "10:30", lead: 30, minutes: 15 }, URL);
     expect(b.summary).toBe("🔔 Pagar la renta");
     expect(b.start).toEqual({ dateTime: "2026-10-23T10:30:00", timeZone: "America/Mexico_City" });
     expect(b.end).toEqual({ dateTime: "2026-10-23T10:45:00", timeZone: "America/Mexico_City" });
@@ -83,7 +83,7 @@ describe("evento del aviso", () => {
   });
 
   it("«A la hora» es alerta de 0 minutos y el fin cruza la medianoche sin romperse", () => {
-    const b = avisoEventBody({ id: "c2", title: "x" }, { date: "2026-10-31", time: "23:50", lead: 0 }, URL);
+    const b = avisoEventBody({ id: "c2", title: "x" }, { date: "2026-10-31", time: "23:50", lead: 0, minutes: 15 }, URL);
     expect(b.reminders.overrides).toEqual([{ method: "popup", minutes: 0 }]);
     expect(b.end.dateTime).toBe("2026-11-01T00:05:00");
   });

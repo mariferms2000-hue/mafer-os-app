@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { and, asc, eq, isNotNull, isNull } from "drizzle-orm";
+import { and, asc, eq, isNotNull, isNull, or } from "drizzle-orm";
 import { CalendarDays, ChevronLeft, ChevronRight, CheckCircle2, RefreshCw, Unplug } from "lucide-react";
 import { db, today, schema } from "@/lib/db";
 import { addDays, currentHour, dayOfWeek } from "@/lib/tz";
@@ -10,6 +10,8 @@ import { TripWeekBand, TripDayBadges, type TripSpan } from "@/components/calenda
 import { MonthChip, WeekChip, OccLine, type Occurrence } from "@/components/calendar/occurrence";
 import { googleStatus } from "@/lib/google/calendar";
 import { disconnectGoogleAction, resyncGoogleAction } from "@/lib/actions/google";
+import { doneOccurrences, rollRecurringCards } from "@/lib/recurring/series";
+import { taskOccurrences, visibleRange } from "@/lib/calendar-occurrences";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Calendario" };
@@ -44,10 +46,21 @@ export default async function CalendarioPage({
   const month = anchor.getUTCMonth();
 
   const events = await db.select().from(schema.events).orderBy(asc(schema.events.date));
+  await rollRecurringCards(); // series: los días no completados se saltan
+  // Tareas abiertas con fecha, y TODAS las series no archivadas (también las
+  // cerradas: su historial sigue visible, como en Google).
   const datedCards = await db
     .select()
     .from(schema.cards)
-    .where(and(eq(schema.cards.archived, false), isNull(schema.cards.completedAt), isNotNull(schema.cards.dueDate)));
+    .where(
+      and(
+        eq(schema.cards.archived, false),
+        or(and(isNull(schema.cards.completedAt), isNotNull(schema.cards.dueDate)), isNotNull(schema.cards.recurrence))
+      )
+    );
+  const range = visibleRange(vista, fecha, hoy);
+  const seriesIds = datedCards.filter((c) => c.recurrence).map((c) => c.id);
+  const done = await doneOccurrences(seriesIds, range.from, range.to);
   const projects = await db
     .select({ id: schema.projects.id, title: schema.projects.title })
     .from(schema.projects)
@@ -70,15 +83,8 @@ export default async function CalendarioPage({
       type: e.type ?? "evento",
       projectId: e.projectId,
     })),
-    ...datedCards.map((c) => ({
-      id: `c-${c.id}`,
-      date: c.dueDate!,
-      time: c.startTime,
-      title: c.title,
-      kind: "tarea" as const,
-      type: "tarea",
-      projectId: c.projectId,
-    })),
+    // las series se expanden en ocurrencias virtuales para el rango visible
+    ...taskOccurrences(datedCards, done, range, hoy),
   ];
   if (proyecto) occ = occ.filter((o) => o.projectId === proyecto);
   if (tipo) occ = occ.filter((o) => (tipo === "tareas" ? o.kind === "tarea" : o.kind === "evento" && o.type === tipo));

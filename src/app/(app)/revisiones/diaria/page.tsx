@@ -13,6 +13,7 @@ import { Priorities, EnergySelector } from "@/components/hoy/priorities";
 import { TaskLine } from "@/components/hoy/task-line";
 import { ReviewShell, ReviewTaskRow, StartReviewButton } from "@/components/reviews/review-ui";
 import type { CardRow } from "@/lib/queries/today";
+import { rollRecurringCards } from "@/lib/recurring/series";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Revisión diaria" };
@@ -33,6 +34,7 @@ export default async function RevisionDiariaPage({
   const { paso: pasoParam } = await searchParams;
   const session = await getOpenReview("diaria");
   const d = today();
+  await rollRecurringCards(); // series: los días no completados se saltan
 
   if (!session) {
     const c = await getReviewCenter();

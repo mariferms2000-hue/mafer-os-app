@@ -8,6 +8,7 @@ import { recommendNow, buildForgetAlerts, type ForgetAlert } from "@/lib/recomme
 import { buildKeepUp } from "@/lib/keep-up";
 import { buildWeekAgenda, currentWeekTaskIds, weekStartOf } from "@/lib/week-agenda";
 import { getProjectsOverview } from "@/lib/queries/projects";
+import { rollRecurringCards } from "@/lib/recurring/series";
 
 export type CardRow = typeof schema.cards.$inferSelect & {
   projectTitle?: string | null;
@@ -32,6 +33,7 @@ async function openCards(): Promise<CardRow[]> {
 /** `weekStart`: lunes de la semana que muestra la Agenda (por omisión, la actual). */
 export async function getTodayData(weekStart?: string) {
   const d = today();
+  await rollRecurringCards(); // series: los días no completados se saltan
   const open = await openCards();
 
   const priorityRows = await db

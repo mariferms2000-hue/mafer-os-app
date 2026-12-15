@@ -11,6 +11,7 @@ import { ProjectIcon } from "@/components/projects/project-icon";
 import { EditProjectButton } from "@/components/projects/edit-project";
 import { NextActionBlock } from "@/components/projects/next-action";
 import { ResumePanel, type ResumeData } from "@/components/projects/resume-panel";
+import { rollRecurringCards } from "@/lib/recurring/series";
 
 export const dynamic = "force-dynamic";
 
@@ -24,6 +25,7 @@ export default async function ProyectoPage({
   const { id } = await params;
   const { retomar } = await searchParams;
   const d = today();
+  await rollRecurringCards(); // series: los días no completados se saltan
   const [project] = await db.select().from(schema.projects).where(eq(schema.projects.id, id)).limit(1);
   if (!project) notFound();
 

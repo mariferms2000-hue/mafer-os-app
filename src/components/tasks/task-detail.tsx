@@ -2,7 +2,7 @@
 
 import { useEffect, useState, useTransition } from "react";
 import { useSearchParams } from "next/navigation";
-import { X, Trash2, Archive, CheckCircle2, Plus, Link2, CalendarX2, Sparkles, Sprout } from "lucide-react";
+import { X, Trash2, Archive, CheckCircle2, Plus, Link2, CalendarX2, Sparkles, Sprout, Repeat } from "lucide-react";
 import { openFocusUrl } from "@/components/focus/focus-overlay";
 import {
   saveTaskAction,
@@ -12,8 +12,12 @@ import {
   setChecklistAction,
   getTaskDetailAction,
   getProjectColumnsAction,
+  endSeriesAction,
+  restoreSeriesAction,
   type TaskDetailData,
 } from "@/lib/actions/cards";
+import { RepeatFields, EventMinutesField } from "./recurrence-fields";
+import { eventMinutesFromForm, parseRule, seriesFromForm, seriesProblem } from "@/lib/recurrence";
 import { MarkPriorityButton } from "./priority-button";
 import { DescriptionEditor } from "./description-editor";
 import type { ChecklistItem } from "@/lib/db/schema";
@@ -154,7 +158,14 @@ function TaskDetailEditor({ data, onClose }: { data: TaskDetailData; onClose: ()
   const [columnId, setColumnId] = useState<string | null>(card.columnId);
   const [columns, setColumns] = useState<ColumnOption[]>(data.columns);
 
-  const [dueDate, setDueDate] = useState(card.dueDate ?? "");
+  // En una serie, la fecha del formulario es el INICIO de la serie; la
+  // próxima ocurrencia pendiente (card.dueDate) se muestra aparte.
+  const wasRecurring = Boolean(card.recurrence);
+  const [repeat, setRepeat] = useState(wasRecurring);
+  const [every, setEvery] = useState(parseRule(card.recurrence)?.interval ?? 1);
+  const [until, setUntil] = useState(card.recurrenceUntil ?? "");
+  const [eventMinutes, setEventMinutes] = useState<number | null>(card.eventMinutes ?? null);
+  const [dueDate, setDueDate] = useState((wasRecurring ? card.recurrenceStart : null) ?? card.dueDate ?? "");
   const [startTime, setStartTime] = useState(card.startTime ?? "");
   const [avisoOn, setAvisoOn] = useState(Boolean(data.aviso));
   const [avisoLead, setAvisoLead] = useState(data.aviso?.leadMinutes ?? DEFAULT_LEAD);
@@ -253,8 +264,43 @@ function TaskDetailEditor({ data, onClose }: { data: TaskDetailData; onClose: ()
     });
   }
 
+  function endSeries() {
+    start(async () => {
+      try {
+        const res = await endSeriesAction(card.id);
+        warnAviso(toast, res);
+        if (!res.ok || !res.prev) {
+          toast.show({ tone: "warn", message: "No se pudo terminar la serie." });
+          return;
+        }
+        const prev = res.prev;
+        toast.show({
+          tone: "info",
+          message: "Serie terminada desde hoy. Las ocurrencias pasadas se conservan.",
+          action: {
+            label: "Deshacer",
+            onClick: async () => {
+              try {
+                warnAviso(toast, await restoreSeriesAction(card.id, prev));
+                toast.show({ tone: "info", message: "La serie sigue como estaba." });
+              } catch {
+                toast.show({ tone: "error", message: "No se pudo deshacer." });
+              }
+            },
+          },
+          duration: 8000,
+        });
+        onClose();
+      } catch {
+        toast.show({ tone: "error", message: "No se pudo terminar la serie." });
+      }
+    });
+  }
+
   function submit(fd: FormData) {
-    const problem = data.avisosOn ? avisoFormProblem(fd) : null;
+    const problem =
+      (data.avisosOn ? avisoFormProblem(fd) : null) ??
+      seriesProblem(seriesFromForm(fd), String(fd.get("startTime") ?? "") || null, eventMinutesFromForm(fd) ?? null);
     if (problem) {
       toast.show({ tone: "warn", message: problem });
       return;
@@ -294,7 +340,7 @@ function TaskDetailEditor({ data, onClose }: { data: TaskDetailData; onClose: ()
               onClick={toggleComplete}
               data-testid="card-complete"
             >
-              <CheckCircle2 size={14} aria-hidden /> {done ? "Reabrir" : "Completar"}
+              <CheckCircle2 size={14} aria-hidden /> {done ? "Reabrir" : wasRecurring ? "Marcar hecha" : "Completar"}
             </button>
             {!done && <MarkPriorityButton cardId={card.id} />}
             {!done && (
@@ -631,7 +677,7 @@ function TaskDetailEditor({ data, onClose }: { data: TaskDetailData; onClose: ()
 
               <div>
                 <div className="flex items-center justify-between">
-                  <label className="label" htmlFor="cd-due">Fecha límite</label>
+                  <label className="label" htmlFor="cd-due">{repeat ? "Empieza" : "Fecha límite"}</label>
                   {(dueDate || startTime) && (
                     <button
                       type="button"
@@ -651,6 +697,54 @@ function TaskDetailEditor({ data, onClose }: { data: TaskDetailData; onClose: ()
                   <input id="cd-due" name="dueDate" type="date" className="input flex-1" value={dueDate} onChange={(e) => setDueDate(e.target.value)} data-testid="card-due-input" />
                   <input aria-label="Hora (opcional)" name="startTime" type="time" className="input !w-28" value={startTime} onChange={(e) => setStartTime(e.target.value)} />
                 </div>
+              </div>
+
+              <div>
+                <span className="label">Duración del bloque</span>
+                <EventMinutesField
+                  value={eventMinutes}
+                  onChange={(m) => {
+                    setDirty(true);
+                    setEventMinutes(m);
+                  }}
+                  startTime={startTime}
+                />
+              </div>
+
+              <div>
+                <span className="label">Repetir</span>
+                <RepeatFields
+                  on={repeat}
+                  onToggle={(v) => {
+                    setDirty(true);
+                    setRepeat(v);
+                    // al quitar la serie, la tarea se queda en su próxima ocurrencia
+                    if (!v && wasRecurring) setDueDate(card.dueDate ?? "");
+                    if (v && !dueDate) setDueDate(card.dueDate ?? "");
+                  }}
+                  every={every}
+                  onEvery={(n) => {
+                    setDirty(true);
+                    setEvery(n);
+                  }}
+                  until={until}
+                  onUntil={(d) => {
+                    setDirty(true);
+                    setUntil(d);
+                  }}
+                  nextDue={wasRecurring && !done ? card.dueDate : null}
+                />
+                {wasRecurring && !done && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost !py-1 !px-2 text-xs mt-2"
+                    disabled={pending}
+                    onClick={endSeries}
+                    data-testid="end-series"
+                  >
+                    <Repeat size={12} aria-hidden /> Terminar serie desde hoy
+                  </button>
+                )}
               </div>
 
               {data.avisosOn ? (
